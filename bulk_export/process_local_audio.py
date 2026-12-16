@@ -119,13 +119,35 @@ def load_api_key() -> bool:
 
 
 def find_claude_cli():
-    """Find `claude` CLI executable. Returns absolute path or None."""
-    for name in ("claude.cmd", "claude.exe", "claude"):
-        p = shutil.which(name)
-        if p:
-            return p
-    return None
+    """Find `claude` CLI. Returns an argv prefix (list) or None.
 
+    The Windows `claude.cmd` shim is the last resort: it is a batch file, so
+    cmd.exe re-parses the command line, and metacharacters (< > | &) inside
+    --system-prompt truncate the prompt and swallow the flags that follow it,
+    including --output-format. The failure is silent — the CLI answers with
+    plain text instead of the JSON envelope we asked for.
+
+    Resolution order:
+      1. a native claude.exe on PATH
+      2. bin/claude.exe inside the npm package   (Claude Code >= 2.1.2xx)
+      3. node + cli.js inside the npm package    (older bundled releases)
+      4. the .cmd shim itself, with a warning in the log
+    """
+    for name in ("claude.exe", "claude.cmd", "claude"):
+        p = shutil.which(name)
+        if not p:
+            continue
+        if p.lower().endswith(".cmd"):
+            pkg = Path(p).parent / "node_modules" / "@anthropic-ai" / "claude-code"
+            exe = pkg / "bin" / "claude.exe"
+            if exe.is_file():
+                return [str(exe)]
+            entry = pkg / "cli.js"
+            node = shutil.which("node")
+            if node and entry.is_file():
+                return [node, str(entry)]
+        return [p]
+    return None
 
 def find_ollama() -> str | None:
     """Probe Ollama at OLLAMA_URL. Returns model name if reachable AND model is loaded, else None."""
@@ -169,7 +191,12 @@ def pick_backend(log, prefer: str | None = None):
     if prefer in (None, "auto", "cli"):
         cli = find_claude_cli()
         if cli:
-            log(f"[backend] using Claude Code CLI subscription: {cli}")
+            log(f"[backend] using Claude Code CLI subscription: {' '.join(cli)}")
+            if cli[0].lower().endswith(".cmd"):
+                log("[backend] ! WARNING: falling back to the .cmd shim. cmd.exe will "
+                    "mangle --system-prompt (< > | are redirections) and swallow "
+                    "--output-format, so expect 'non-JSON envelope' errors. Neither "
+                    "bin/claude.exe nor cli.js was found in @anthropic-ai/claude-code")
             return "cli", cli
         if prefer == "cli":
             sys.exit("claude CLI not found in PATH. Install via: npm install -g @anthropic-ai/claude-code")
@@ -505,7 +532,7 @@ def _call_ollama(ollama_model: str, stem: str, transcript: str, log):
     return None
 
 
-def _call_claude_cli(claude_path: str, model: str, stem: str, transcript: str, log):
+def _call_claude_cli(claude_argv: list, model: str, stem: str, transcript: str, log):
     """Call Claude through `claude --print` (uses Claude Code subscription)."""
     user_prompt = (
         f"Транскрипт записи (имя исходного файла: {stem}):\n\n"
@@ -515,7 +542,7 @@ def _call_claude_cli(claude_path: str, model: str, stem: str, transcript: str, l
     for attempt in (1, 2, 3):
         try:
             proc = subprocess.run(
-                [claude_path,
+                [*claude_argv,
                  "--print",
                  "--model", model,
                  "--system-prompt", SYSTEM_PROMPT,
